@@ -1,0 +1,16 @@
+{
+  "name": "feishu-notify",
+  "version": "0.1.0",
+  "description": "Feishu Notify tweak for Codex++ (bidirectional Codex <-> Feishu bridge)",
+  "private": true,
+  "scripts": {
+    "build": "node build.js",
+    "dev": "node build.js --watch"
+  },
+  "dependencies": {
+    "@larksuiteoapi/node-sdk": "^1.42.0"
+  },
+  "devDependencies": {
+    "esbuild": "^0.24.0"
+  }
+}

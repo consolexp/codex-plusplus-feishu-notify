@@ -1,0 +1,16 @@
+{
+  "id": "io.github.consolexp.feishu-notify",
+  "name": "Feishu Notify",
+  "version": "0.1.0",
+  "githubRepo": "consolexp/codex-plusplus-feishu-notify",
+  "description": "Bidirectional conversation bridge between Codex Desktop and Feishu: notifications, per-session groups, image round-trips, and continue/new-task from Feishu.",
+  "author": {
+    "name": "consolexp",
+    "url": "https://github.com/consolexp"
+  },
+  "homepage": "https://github.com/consolexp/codex-plusplus-feishu-notify",
+  "tags": ["integration", "feishu", "notification", "agent-bridge"],
+  "scope": "both",
+  "main": "index.js",
+  "permissions": ["settings", "ipc", "filesystem", "network"]
+}
