@@ -639,22 +639,15 @@ class SessionManager {
       }
     }
 
-    // 2. Send the completion result as a rich-text post. Feishu post messages
-    // preserve links, bold text, lists and inline uploaded images better than a
-    // single interactive-card lark_md block.
+    // 2. Send the final result as a SINGLE rich-text post (§8): body + blank
+    // line + duration, no title. The running card above is now the blank
+    // "已完成" state; this post is the only result message.
     try {
       const prepared = await this._prepareCompletionImages(summary, imageSegments);
-      if (prepared.summary || prepared.imageSegments.length > 0 || !hasImages) {
-        await this.client.sendPost(chatInfo.chatId, this.cards.completionPost(prepared.summary, sessionTitle, prepared.imageSegments));
-      }
-      const card = this.cards.completionCard(
-        "",
-        finalDuration,
-        sessionTitle,
-        hasImages || prepared.imageSegments.length > 0,
-        []
+      await this.client.sendPost(
+        chatInfo.chatId,
+        this.cards.completionPost(prepared.summary, finalDuration, prepared.imageSegments)
       );
-      await this.client.sendCard(chatInfo.chatId, card);
     } catch (e) {
       this.logger?.warn("session", "send completion rich post failed, falling back to card", e?.message);
       try {

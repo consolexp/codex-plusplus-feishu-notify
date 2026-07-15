@@ -202,6 +202,10 @@ class CodexBridge {
     }
 
     if (msg.kind === "event" && msg.event && this._onEvent) {
+      this.logger?.info("agent", "Agent event received", {
+        type: msg.event.type,
+        sessionId: String(msg.event.sessionId || "").slice(0, 12),
+      });
       this._onEvent(msg.event);
       return;
     }

@@ -31,7 +31,7 @@ const LOG_PREFIX = "__FEISHU_NOTIFY_LOG__";
 const COMMAND_FN = "__feishuNotifyCommand";
 const STOP_FN = "__feishuNotifyStop";
 const STATE_KEY = "__feishuNotifyInject";
-const BRIDGE_VERSION = 10;
+const BRIDGE_VERSION = 17;
 
 function buildInjectionScript() {
   const NL = "String.fromCharCode(10)";
@@ -55,7 +55,10 @@ function buildInjectionScript() {
   }
 
   function emitEvent(event) {
-    try { console.info(RPC_PREFIX + JSON.stringify({ kind: "event", event })); } catch {}
+    try {
+      emitLog("info", "emit agent event", { type: event && event.type, sessionId: String(event && event.sessionId || "").slice(0, 12) });
+      console.info(RPC_PREFIX + JSON.stringify({ kind: "event", event }));
+    } catch {}
   }
 
   function emitResult(cmdId, ok, result, error) {
@@ -77,6 +80,7 @@ function buildInjectionScript() {
 
   // ---- Manager discovery ----
   let _manager = null;
+  const _managers = new Set();
   let _discoveryAttempts = 0;
 
   function looksLikeCodexManager(v) {
@@ -92,54 +96,65 @@ function buildInjectionScript() {
     );
   }
 
-  function collectManagers(value, visited, out) {
-    if (!value || typeof value !== "object" || visited.has(value)) return;
+  function looksLikeAppServerRegistry(v) {
+    return Boolean(
+      v && typeof v === "object" && typeof v.getAll === "function" && (
+        typeof v.getImplForHostId === "function" ||
+        typeof v.getForHostId === "function" ||
+        typeof v.getMaybeForConversationId === "function"
+      )
+    );
+  }
+
+  function collectManagers(value, visited, out, depth = 0) {
+    if (!value || typeof value !== "object" || visited.has(value) || depth > 4) return;
     visited.add(value);
     if (looksLikeCodexManager(value)) out.add(value);
+    if (looksLikeAppServerRegistry(value)) {
+      try {
+        const managers = value.getAll();
+        if (Array.isArray(managers)) for (const manager of managers) if (looksLikeCodexManager(manager)) out.add(manager);
+      } catch {}
+    }
     try {
-      for (const key of Object.keys(value)) {
-        const v = value[key];
-        if (v && typeof v === "object" && !visited.has(v)) collectManagers(v, visited, out);
+      const entries = Array.isArray(value) ? value.slice(0, 30).entries() : Object.entries(value).slice(0, 100);
+      for (const entry of entries) {
+        const key = Array.isArray(value) ? entry[0] : entry[0];
+        if (/^_|fiber|return|child|sibling|stateNode|alternate/i.test(String(key))) continue;
+        const v = Array.isArray(value) ? entry[1] : entry[1];
+        if (v && typeof v === "object" && !visited.has(v)) collectManagers(v, visited, out, depth + 1);
       }
     } catch {}
   }
 
-  function walkFiber(fiber, depth, maxDepth, out) {
-    if (!fiber || depth > maxDepth) return;
+  function walkFiber(fiber, out, seen) {
+    if (!fiber || seen.has(fiber)) return;
+    seen.add(fiber);
     const visited = new WeakSet();
     collectManagers(fiber.memoizedProps, visited, out);
-    let state = fiber.memoizedState;
-    let n = 0;
-    while (state && n < 20) {
-      const q = state.queue;
-      if (q && q.lastRenderedState && typeof q.lastRenderedState === "object") {
-        collectManagers(q.lastRenderedState, visited, out);
-      }
-      state = state.next; n++;
-    }
+    collectManagers(fiber.memoizedState, visited, out);
     if (fiber.stateNode && typeof fiber.stateNode === "object" && fiber.stateNode !== fiber) {
       collectManagers(fiber.stateNode, visited, out);
     }
-    walkFiber(fiber.child, depth + 1, maxDepth, out);
-    walkFiber(fiber.sibling, depth + 1, maxDepth, out);
+    walkFiber(fiber.child, out, seen);
+    walkFiber(fiber.sibling, out, seen);
   }
 
   function discoverManager() {
     _discoveryAttempts++;
     try {
       const roots = [];
-      const rootById = document.getElementById("root");
-      if (rootById) roots.push(rootById);
-      for (const node of [document.body, document.documentElement]) {
-        if (node && Object.keys(node).some(k => k.startsWith("__reactContainer$") || k.startsWith("__reactFiber$"))) roots.push(node);
+      for (const node of Array.from(document.querySelectorAll("body, body *"))) {
+        if (Object.keys(node).some(k => k.startsWith("__reactContainer$") || k.startsWith("__reactFiber$"))) roots.push(node);
       }
-      if (roots.length === 0 && document.body && document.body.firstElementChild) roots.push(document.body.firstElementChild);
       const out = new Set();
+      const seenFibers = new Set();
       for (const el of roots) {
         const fiber = getReactFiber(el);
-        if (fiber) walkFiber(fiber, 0, 50, out);
+        if (fiber) walkFiber(fiber, out, seenFibers);
       }
       if (out.size > 0) {
+        for (const manager of out) _managers.add(manager);
         _manager = [...out][0];
         if (_discoveryAttempts <= 3) emitLog("info", "Manager discovered", { count: out.size });
       }
@@ -151,11 +166,11 @@ function buildInjectionScript() {
       try {
         for (const key of Object.keys(window)) {
           const v = window[key];
-          if (looksLikeCodexManager(v)) { _manager = v; break; }
+          if (looksLikeCodexManager(v)) { _managers.add(v); _manager = v; break; }
         }
       } catch {}
     }
-    return _manager !== null;
+    return _managers.size > 0;
   }
 
   // ---- MCP over electronBridge ----
@@ -287,7 +302,7 @@ function buildInjectionScript() {
   let _running = false;
   let _hasActive = false;
   let _lastWsKey = "";
-  let _managerCallbackUnsub = null;
+  const _managerSubscriptions = new Map();
   let _managerMode = false;
   let _activeTimer = null;   // fast timer while a turn is in progress (manager mode)
   let _discoveryTimer = null; // low-freq MCP list + manager rediscovery
@@ -312,6 +327,21 @@ function buildInjectionScript() {
     if (status === "in_progress") status = "inProgress";
     if (status === "done" || status === "finished") status = "completed";
     return status; // "" when unknown — callers treat this as "no change"
+  }
+
+  function turnActivityMs(turn) {
+    if (!turn || typeof turn !== "object") return 0;
+    const values = [
+      turn.updatedAtMs, turn.updated_at_ms, turn.updatedAt, turn.updated_at,
+      turn.completedAtMs, turn.completed_at_ms, turn.completedAt, turn.completed_at,
+      turn.startedAtMs, turn.started_at_ms, turn.startedAt, turn.started_at,
+      turn.createdAtMs, turn.created_at_ms, turn.createdAt, turn.created_at,
+    ];
+    for (const value of values) {
+      const parsed = timestampMs(value);
+      if (parsed > 0) return parsed;
+    }
+    return 0;
   }
 
   // Emit the correct sequence of normalized events for one conversation's latest
@@ -352,9 +382,16 @@ function buildInjectionScript() {
         // is seeded silently; only turns that start AFTER we begin watching
         // fire task_started. This prevents a burst of group creation for
         // historical conversations on startup/hot-reload.
-        if (status !== "inProgress") {
+        if (status === "completed") {
+          const activityMs = turnActivityMs(turn);
+          if (activityMs > 0 && Date.now() - activityMs <= 2 * 60 * 1000) {
+            emitEvent({ type: "task_started", sessionId: id, title, projectName, cwd, question });
+            if (question) emitEvent({ type: "question_sent", sessionId: id, question, cwd });
+            emitEvent({ type: "task_completed", sessionId: id, result: extractResult(turn), duration: "", images: [], title, projectName, cwd });
+          }
           return;
         }
+        if (status !== "inProgress") return;
         emitEvent({ type: "task_started", sessionId: id, title, projectName, cwd, question });
       } else if (titleChanged) {
         emitEvent({ type: "title_changed", sessionId: id, title, projectName, cwd });
@@ -389,11 +426,13 @@ function buildInjectionScript() {
       if (id && !seen.has(id)) { seen.add(id); ids.push(id); }
     };
     const sources = [];
-    if (_manager && typeof _manager.getRecentConversations === "function") {
-      try { sources.push(_manager.getRecentConversations()); } catch {}
-    }
-    if (_manager && typeof _manager.getCachedConversations === "function") {
-      try { sources.push(_manager.getCachedConversations()); } catch {}
+    for (const manager of _managers) {
+      if (typeof manager.getRecentConversations === "function") {
+        try { sources.push(manager.getRecentConversations()); } catch {}
+      }
+      if (typeof manager.getCachedConversations === "function") {
+        try { sources.push(manager.getCachedConversations()); } catch {}
+      }
     }
     for (const list of sources) {
       if (!Array.isArray(list)) continue;
@@ -421,12 +460,18 @@ function buildInjectionScript() {
   }
 
   function managerConversation(id) {
-    if (!_manager || typeof _manager.getConversation !== "function") return null;
-    try { return _manager.getConversation(id); } catch { return null; }
+    for (const manager of _managers) {
+      if (typeof manager.getConversation !== "function") continue;
+      try {
+        const conversation = manager.getConversation(id);
+        if (conversation) return conversation;
+      } catch {}
+    }
+    return null;
   }
 
   function syncViaManager() {
-    if (!_manager || typeof _manager.getConversation !== "function") return;
+    if (_managers.size === 0) return;
     _hasActive = false;
     const ids = managerRecentIds();
     for (const id of ids) {
@@ -468,20 +513,24 @@ function buildInjectionScript() {
   }
 
   function enterManagerMode() {
+    let subscribed = false;
+    for (const manager of _managers) {
+      if (typeof manager.getConversation !== "function" || typeof manager.addAnyConversationCallback !== "function") continue;
+      if (_managerSubscriptions.has(manager)) { subscribed = true; continue; }
+      try {
+        const unsubscribe = manager.addAnyConversationCallback((...args) => {
+          _lastManagerCallbackAt = Date.now();
+          rememberManagerCallbackIds(args);
+          scheduleManagerSync(false);
+        });
+        _managerSubscriptions.set(manager, typeof unsubscribe === "function" ? unsubscribe : null);
+        subscribed = true;
+      } catch (e) {
+        emitLog("warn", "addAnyConversationCallback failed", e && e.message);
+      }
+    }
+    if (!subscribed) return false;
     if (_managerMode) return true;
-    if (!_manager || typeof _manager.getConversation !== "function" || typeof _manager.addAnyConversationCallback !== "function") {
-      return false;
-    }
-    try {
-      _managerCallbackUnsub = _manager.addAnyConversationCallback((...args) => {
-        _lastManagerCallbackAt = Date.now();
-        rememberManagerCallbackIds(args);
-        scheduleManagerSync(false);
-      });
-    } catch (e) {
-      emitLog("warn", "addAnyConversationCallback failed", e && e.message);
-      return false;
-    }
     _managerMode = true;
     _lastManagerCallbackAt = Date.now();
     emitLog("info", "Manager streaming mode enabled (event-driven getConversation)");
@@ -490,6 +539,20 @@ function buildInjectionScript() {
   }
 
   // ---- MCP path (fallback + always-on workspace/id discovery) ----
+  function timestampMs(value) {
+    if (typeof value === "string") {
+      const numeric = Number(value);
+      if (Number.isFinite(numeric)) value = numeric;
+      else {
+        const parsed = Date.parse(value);
+        return Number.isFinite(parsed) ? parsed : 0;
+      }
+    }
+    const number = Number(value) || 0;
+    if (number <= 0) return 0;
+    return number < 100000000000 ? number * 1000 : number;
+  }
+
   async function discoverThreads(processTurns) {
     const list = await sendMcp("thread/list", { limit: 50, cursor: null, sortKey: "updated_at", modelProviders: [], sourceKinds: [], archived: false }, "local", 8000);
     const threads = Array.isArray(list && list.data) ? list.data : (Array.isArray(list) ? list : []);
@@ -507,18 +570,29 @@ function buildInjectionScript() {
 
     if (!processTurns) return;
 
-    const nowSec = Math.floor(Date.now() / 1000);
     const recent = threads
       .filter(t => t.id || t.thread_id)
-      .sort((a, b) => (b.updatedAt || b.updated_at || 0) - (a.updatedAt || a.updated_at || 0))
-      .slice(0, 10);
+      .sort((a, b) => {
+        const aStatus = normalizeTurnStatus(a.status && (a.status.type || a.status));
+        const bStatus = normalizeTurnStatus(b.status && (b.status.type || b.status));
+        if (aStatus === "inProgress" && bStatus !== "inProgress") return -1;
+        if (bStatus === "inProgress" && aStatus !== "inProgress") return 1;
+        return timestampMs(b.updatedAt || b.updated_at || b.lastActiveAt || b.createdAt) -
+          timestampMs(a.updatedAt || a.updated_at || a.lastActiveAt || a.createdAt);
+      });
 
     _hasActive = false;
     for (const thread of recent) {
       const id = thread.id || thread.thread_id;
-      const updatedAt = thread.updatedAt || thread.updated_at || 0;
+      const updatedAt = timestampMs(thread.updatedAt || thread.updated_at || thread.lastActiveAt || thread.createdAt);
       const tracked = _tracked.get(id);
-      if (updatedAt > 0 && (nowSec - updatedAt) > 600 && (!tracked || tracked.status !== "inProgress")) continue;
+      const threadStatus = normalizeTurnStatus(thread.status && (thread.status.type || thread.status));
+      if (
+        updatedAt > 0 &&
+        Date.now() - updatedAt > 30 * 60 * 1000 &&
+        threadStatus !== "inProgress" &&
+        (!tracked || tracked.status !== "inProgress")
+      ) continue;
 
       let full = thread;
       try { const rd = await sendMcp("thread/read", { threadId: id }, "local", 5000); full = (rd && rd.data) || rd || thread; } catch {}
@@ -584,9 +658,14 @@ function buildInjectionScript() {
     // consume Feishu API quota.
     const discover = async () => {
       if (!_running) return;
+      discoverManager();
+      enterManagerMode();
       if (_managerMode) scheduleManagerSync(true);
-      const managerCallbackStale = _managerMode && Date.now() - _lastManagerCallbackAt > 15000;
-      try { await discoverThreads(!_managerMode || managerCallbackStale); } catch {}
+      // Always let the local MCP path read recent turns too. Manager
+      // getConversation snapshots have proven unreliable at surfacing the
+      // active/just-finished turn on this build, so MCP thread/read is the
+      // dependable source of truth. It is local and does not touch Feishu quota.
+      try { await discoverThreads(true); } catch (e) { emitLog("warn", "watchdog discoverThreads failed", e && e.message); }
       if (_running) _discoveryTimer = setTimeout(discover, DISCOVERY_MS);
     };
     discover();
@@ -597,8 +676,10 @@ function buildInjectionScript() {
     _managerMode = false;
     if (_activeTimer) { clearInterval(_activeTimer); _activeTimer = null; }
     if (_discoveryTimer) { clearTimeout(_discoveryTimer); _discoveryTimer = null; }
-    try { _managerCallbackUnsub?.(); } catch {}
-    _managerCallbackUnsub = null;
+    for (const unsubscribe of _managerSubscriptions.values()) {
+      try { unsubscribe?.(); } catch {}
+    }
+    _managerSubscriptions.clear();
     _callbackConversationIds.clear();
   }
 

@@ -63,6 +63,11 @@ class Notifier {
     const { type } = event || {};
     if (!type) return;
 
+    this.logger?.info("notifier", "Handling agent event", {
+      type,
+      sessionId: String(event.sessionId || "").slice(0, 12),
+    });
+
     try {
       switch (type) {
         case AGENT_EVENT_TYPES.ACTIVE_SESSIONS_UPDATE:

@@ -30,7 +30,8 @@ class CardBuilder {
    */
   runningCardKit(status, durationText, sessionTitle, streamingText = "", phase = "") {
     const statusText = this._statusText(status);
-    const titleText = sessionTitle ? `${statusText} · ${sessionTitle}` : statusText;
+    // §7: header shows only the status word (e.g. "处理中") — no session title.
+    const titleText = statusText;
     const content = streamingText.length > 4000 ? streamingText.slice(0, 4000) + "..." : streamingText;
     const phaseText = this._phaseText(phase || status);
 
@@ -97,10 +98,13 @@ class CardBuilder {
 
   // --- Completion ---
 
-  completionPost(summary, sessionTitle, imageSegments) {
-    const title = sessionTitle || this.t("msg_task_result");
+  /**
+   * Final result as a single rich-text post: body + blank line + duration.
+   * No title (§8): the running card already carried the task title, so the
+   * result message stays clean — just the conclusion text and the elapsed time.
+   */
+  completionPost(summary, durationText, imageSegments) {
     const content = [];
-    content.push([{ tag: "text", text: `✅ ${title}` }]);
 
     const parts = imageSegments && imageSegments.length > 0
       ? this._splitTextByImages(summary || "", imageSegments)
@@ -117,8 +121,16 @@ class CardBuilder {
       }
     }
 
-    if (content.length === 1) content.push([{ tag: "text", text: this.t("msg_task_done_generic") }]);
-    return { zh_cn: { title, content } };
+    if (content.length === 0) content.push([{ tag: "text", text: this.t("msg_task_done_generic") }]);
+
+    // Blank line + duration footer.
+    if (durationText) {
+      content.push([{ tag: "text", text: " " }]);
+      content.push([{ tag: "text", text: `${this.t("msg_duration")}: ${durationText}` }]);
+    }
+
+    // Empty title so Feishu renders no header line.
+    return { zh_cn: { title: "", content } };
   }
 
   completionCard(summary, durationText, sessionTitle, hasImages, imageSegments) {
