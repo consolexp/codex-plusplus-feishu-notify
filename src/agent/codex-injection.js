@@ -31,7 +31,7 @@ const LOG_PREFIX = "__FEISHU_NOTIFY_LOG__";
 const COMMAND_FN = "__feishuNotifyCommand";
 const STOP_FN = "__feishuNotifyStop";
 const STATE_KEY = "__feishuNotifyInject";
-const BRIDGE_VERSION = 6;
+const BRIDGE_VERSION = 10;
 
 function buildInjectionScript() {
   const NL = "String.fromCharCode(10)";
@@ -292,6 +292,9 @@ function buildInjectionScript() {
   let _activeTimer = null;   // fast timer while a turn is in progress (manager mode)
   let _discoveryTimer = null; // low-freq MCP list + manager rediscovery
   let _syncThrottle = 0;      // debounce manager syncs
+  let _lastManagerCallbackAt = 0;
+  let _lastManagerSummaryAt = 0;
+  const _callbackConversationIds = new Set();
   const DISCOVERY_MS = 10000;      // MCP thread/list cadence (workspaces + ids)
   const ACTIVE_TICK_MS = 700;      // manager-mode active refresh (duration + safety)
   const MCP_IDLE_MS = 10000;       // MCP fallback idle poll
@@ -379,17 +382,42 @@ function buildInjectionScript() {
 
   // ---- Manager path ----
   function managerRecentIds() {
-    if (!_manager || typeof _manager.getRecentConversations !== "function") return [];
-    let list;
-    try { list = _manager.getRecentConversations(); } catch { return []; }
-    if (!Array.isArray(list)) return [];
     const ids = [];
     const seen = new Set();
-    for (const c of list) {
-      const id = (c && (c.id || c.conversationId)) || "";
+    const addId = (value) => {
+      const id = typeof value === "string" ? value.trim() : "";
       if (id && !seen.has(id)) { seen.add(id); ids.push(id); }
+    };
+    const sources = [];
+    if (_manager && typeof _manager.getRecentConversations === "function") {
+      try { sources.push(_manager.getRecentConversations()); } catch {}
     }
+    if (_manager && typeof _manager.getCachedConversations === "function") {
+      try { sources.push(_manager.getCachedConversations()); } catch {}
+    }
+    for (const list of sources) {
+      if (!Array.isArray(list)) continue;
+      for (const c of list) {
+        addId((c && (c.id || c.conversationId)) || "");
+      }
+    }
+    for (const id of _callbackConversationIds) addId(id);
+    for (const id of _tracked.keys()) addId(id);
     return ids;
+  }
+
+  function rememberManagerCallbackIds(args) {
+    for (const value of args) {
+      const candidates = typeof value === "string"
+        ? [value]
+        : value && typeof value === "object"
+          ? [value.conversationId, value.threadId, value.thread_id, value.id]
+          : [];
+      for (const candidate of candidates) {
+        const id = typeof candidate === "string" ? candidate.trim() : "";
+        if (id && managerConversation(id)) _callbackConversationIds.add(id);
+      }
+    }
   }
 
   function managerConversation(id) {
@@ -401,7 +429,7 @@ function buildInjectionScript() {
     if (!_manager || typeof _manager.getConversation !== "function") return;
     _hasActive = false;
     const ids = managerRecentIds();
-    for (const id of ids.slice(0, 12)) {
+    for (const id of ids) {
       const conv = managerConversation(id);
       if (!conv) continue;
       const turns = Array.isArray(conv.turns) ? conv.turns : [];
@@ -410,6 +438,11 @@ function buildInjectionScript() {
       const title = conv.title || conv.name || "";
       const cwd = conv.cwd || "";
       processTurn(id, title, cwd, turn);
+    }
+    const now = Date.now();
+    if (now - _lastManagerSummaryAt > 30000) {
+      _lastManagerSummaryAt = now;
+      emitLog("info", "Manager sync summary", { conversationCount: ids.length, hasActive: _hasActive });
     }
     _updateActiveTimer();
   }
@@ -440,12 +473,17 @@ function buildInjectionScript() {
       return false;
     }
     try {
-      _managerCallbackUnsub = _manager.addAnyConversationCallback(() => scheduleManagerSync(false));
+      _managerCallbackUnsub = _manager.addAnyConversationCallback((...args) => {
+        _lastManagerCallbackAt = Date.now();
+        rememberManagerCallbackIds(args);
+        scheduleManagerSync(false);
+      });
     } catch (e) {
       emitLog("warn", "addAnyConversationCallback failed", e && e.message);
       return false;
     }
     _managerMode = true;
+    _lastManagerCallbackAt = Date.now();
     emitLog("info", "Manager streaming mode enabled (event-driven getConversation)");
     scheduleManagerSync(true);
     return true;
@@ -539,11 +577,16 @@ function buildInjectionScript() {
     };
     tryManager();
 
-    // Always-on low-frequency MCP discovery for workspace list + active ids
-    // (does not read per-turn content; safe alongside manager mode).
+    // Always-on watchdog. Manager callbacks can silently stop after a long-lived
+    // Codex renderer changes its internal conversation manager. Proactively sync
+    // the manager, and if its callback has been quiet for a while, let MCP read
+    // recent turns as a low-frequency recovery path. MCP is local and does not
+    // consume Feishu API quota.
     const discover = async () => {
       if (!_running) return;
-      try { await discoverThreads(false); } catch {}
+      if (_managerMode) scheduleManagerSync(true);
+      const managerCallbackStale = _managerMode && Date.now() - _lastManagerCallbackAt > 15000;
+      try { await discoverThreads(!_managerMode || managerCallbackStale); } catch {}
       if (_running) _discoveryTimer = setTimeout(discover, DISCOVERY_MS);
     };
     discover();
@@ -556,6 +599,7 @@ function buildInjectionScript() {
     if (_discoveryTimer) { clearTimeout(_discoveryTimer); _discoveryTimer = null; }
     try { _managerCallbackUnsub?.(); } catch {}
     _managerCallbackUnsub = null;
+    _callbackConversationIds.clear();
   }
 
   // ---- Command handlers ----
