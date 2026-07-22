@@ -115,8 +115,16 @@ class SidebarToggle {
 
     const ranked = settingsControls
       .map((control) => {
-        const group = this._findControlButtonGroup(control);
-        return group ? { control, group, score: this._scoreFooterGroup(group) } : null;
+        const footerRow = this._findSidebarFooterRow(control);
+        const group = footerRow || this._findControlButtonGroup(control);
+        return group
+          ? {
+              control,
+              group,
+              placement: footerRow ? "footer-row" : "inline-row",
+              score: this._scoreFooterGroup(group),
+            }
+          : null;
       })
       .filter(Boolean)
       .sort((a, b) => b.score - a.score);
@@ -127,7 +135,7 @@ class SidebarToggle {
       anchor: best.group,
       control: best.control,
       insertAfter: this._directChildOf(best.control, best.group),
-      placement: "inline-row",
+      placement: best.placement,
     };
   }
 
@@ -146,14 +154,43 @@ class SidebarToggle {
       .trim()
       .toLowerCase();
 
-    if (!label) return false;
-    if (!/(^|\s)(settings)(\s|$)/i.test(label) && !label.includes("设置")) return false;
-
     const rect = control.getBoundingClientRect();
     if (rect.width < 18 || rect.height < 18) return false;
     if (rect.left > Math.max(420, window.innerWidth * 0.45)) return false;
     if (rect.top < window.innerHeight * 0.45) return false;
-    return true;
+
+    const isSettings =
+      /(^|\s)(settings)(\s|$)/i.test(label) || label.includes("设置");
+    if (isSettings) return true;
+
+    // Codex 26.715 moved Settings into the profile menu. Its visible sidebar
+    // control is now the wide menu trigger in the footer, independent of locale.
+    return (
+      control.getAttribute("aria-haspopup") === "menu" &&
+      rect.width >= 64 &&
+      Boolean(this._findSidebarFooterRow(control))
+    );
+  }
+
+  _findSidebarFooterRow(control) {
+    let node = control.parentElement;
+    for (let depth = 0; node && node !== document.body && depth < 5; depth += 1) {
+      if (!(node instanceof HTMLElement)) break;
+      const rect = node.getBoundingClientRect();
+      const className = String(node.className || "");
+      const isFooterRow =
+        rect.width >= 120 &&
+        rect.width < 420 &&
+        rect.height >= 24 &&
+        rect.height < 72 &&
+        rect.left < Math.max(420, window.innerWidth * 0.45) &&
+        rect.top > window.innerHeight * 0.45 &&
+        /(^|\s)h-toolbar(\s|$)/.test(className) &&
+        /(^|\s)items-center(\s|$)/.test(className);
+      if (isFooterRow) return node;
+      node = node.parentElement;
+    }
+    return null;
   }
 
   _findControlButtonGroup(control) {

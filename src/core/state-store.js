@@ -54,6 +54,7 @@ class StateStore {
       activeCards: path.join(dataDir, "active-cards.json"),
       workspaceMsgMap: path.join(dataDir, "workspace-msg-map.json"),
       avatars: path.join(dataDir, "avatars.json"),
+      sentQuestions: path.join(dataDir, "sent-questions.json"),
     };
     this._sessionMapWriteQueue = Promise.resolve();
   }
@@ -93,6 +94,7 @@ class StateStore {
     this.state[STATE_KEYS.PENDING_IMAGES] = await this._get("pendingImages", {});
     this.state[STATE_KEYS.PENDING_INPUTS] = await this._get("pendingInputs", {});
     this.state[STATE_KEYS.WORKSPACE_MSG_MAP] = this._loadFile("workspaceMsgMap") || (await this._get("workspaceMsgMap", {}));
+    this.state.sentQuestions = this._loadFile("sentQuestions") || (await this._get("sentQuestions", []));
   }
 
   async _get(key, dflt) {
@@ -153,6 +155,7 @@ class StateStore {
   async setState(key, value) {
     this.state[key] = value;
     if (key === STATE_KEYS.WORKSPACE_MSG_MAP) this._saveFile("workspaceMsgMap", value || {});
+    if (key === "sentQuestions") this._saveFile("sentQuestions", value || []);
     try {
       await this.api.storage.set(key, value);
     } catch {

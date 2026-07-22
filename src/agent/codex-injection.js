@@ -31,7 +31,7 @@ const LOG_PREFIX = "__FEISHU_NOTIFY_LOG__";
 const COMMAND_FN = "__feishuNotifyCommand";
 const STOP_FN = "__feishuNotifyStop";
 const STATE_KEY = "__feishuNotifyInject";
-const BRIDGE_VERSION = 17;
+const BRIDGE_VERSION = 18;
 
 function buildInjectionScript() {
   const NL = "String.fromCharCode(10)";
@@ -329,11 +329,9 @@ function buildInjectionScript() {
     return status; // "" when unknown — callers treat this as "no change"
   }
 
-  function turnActivityMs(turn) {
+  function turnStartedMs(turn) {
     if (!turn || typeof turn !== "object") return 0;
     const values = [
-      turn.updatedAtMs, turn.updated_at_ms, turn.updatedAt, turn.updated_at,
-      turn.completedAtMs, turn.completed_at_ms, turn.completedAt, turn.completed_at,
       turn.startedAtMs, turn.started_at_ms, turn.startedAt, turn.started_at,
       turn.createdAtMs, turn.created_at_ms, turn.createdAt, turn.created_at,
     ];
@@ -367,11 +365,15 @@ function buildInjectionScript() {
     if (unchanged && status !== "inProgress") return;
 
     const question = extractQuestion(turn);
+    const startedAt = turnStartedMs(turn);
 
     if (!unchanged) {
       const titleChanged = !tracked || tracked.title !== title;
       const isNewTurn = !tracked || tracked.turnId !== turnId;
-      _tracked.set(id, { turnId, status, title });
+      const notify = isNewTurn
+        ? (startedAt > 0 ? startedAt >= _pluginStart : status === "inProgress")
+        : tracked.notify !== false;
+      _tracked.set(id, { turnId, status, title, notify });
 
       emitLog("info", "processTurn change", { id: id.slice(0, 12), status, isNewTurn, hasTracked: !!tracked, questionLen: question ? question.length : 0 });
 
@@ -382,31 +384,25 @@ function buildInjectionScript() {
         // is seeded silently; only turns that start AFTER we begin watching
         // fire task_started. This prevents a burst of group creation for
         // historical conversations on startup/hot-reload.
-        if (status === "completed") {
-          const activityMs = turnActivityMs(turn);
-          if (activityMs > 0 && Date.now() - activityMs <= 2 * 60 * 1000) {
-            emitEvent({ type: "task_started", sessionId: id, title, projectName, cwd, question });
-            if (question) emitEvent({ type: "question_sent", sessionId: id, question, cwd });
-            emitEvent({ type: "task_completed", sessionId: id, result: extractResult(turn), duration: "", images: [], title, projectName, cwd });
-          }
-          return;
-        }
-        if (status !== "inProgress") return;
+        if (status !== "inProgress" || !notify) return;
         emitEvent({ type: "task_started", sessionId: id, title, projectName, cwd, question });
-      } else if (titleChanged) {
+      } else if (notify && titleChanged) {
         emitEvent({ type: "title_changed", sessionId: id, title, projectName, cwd });
       }
 
       // A brand-new turn on an already-tracked conversation IS a new task.
-      if (tracked && isNewTurn && status === "inProgress" && tracked.turnId !== turnId) {
+      if (notify && tracked && isNewTurn && status === "inProgress" && tracked.turnId !== turnId) {
         emitEvent({ type: "task_started", sessionId: id, title, projectName, cwd, question });
       }
-      if (isNewTurn && question) emitEvent({ type: "question_sent", sessionId: id, question, cwd });
-      if (status === "inProgress" && (!tracked || tracked.status !== "inProgress")) {
+      if (notify && status === "inProgress" && isNewTurn && question) {
+        emitEvent({ type: "question_sent", sessionId: id, question, cwd });
+      }
+      if (notify && status === "inProgress" && (!tracked || tracked.status !== "inProgress")) {
         emitEvent({ type: "status_update", sessionId: id, status: "running", title, cwd });
       }
     }
 
+    if (_tracked.get(id)?.notify === false) return;
     if (status === "inProgress") {
       _hasActive = true;
       emitEvent({ type: "streaming_content", sessionId: id, content: extractStreamingText(turn).slice(0, 4000), phase: phaseOf(turn) });

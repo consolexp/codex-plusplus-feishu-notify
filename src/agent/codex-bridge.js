@@ -33,6 +33,9 @@ class CodexBridge {
     this._onEvent = null;
     this._pending = new Map(); // cmdId -> { resolve, reject, timer }
     this._nextId = 1;
+    this._running = false;
+    this._injecting = new Set();
+    this._monitorWebContents = null;
   }
 
   onEvent(cb) {
@@ -41,6 +44,7 @@ class CodexBridge {
 
   start() {
     try {
+      this._running = true;
       const { app, webContents } = require("electron");
       for (const wc of webContents.getAllWebContents()) this._attach(wc);
       if (!this._listenerRegistered) {
@@ -54,7 +58,9 @@ class CodexBridge {
     }
   }
 
-  stop() {
+  async stop() {
+    this._running = false;
+    const injectedStops = [];
     try {
       const { app } = require("electron");
       if (this._listenerRegistered && this._webContentsHandler) {
@@ -66,9 +72,19 @@ class CodexBridge {
     this._listenerRegistered = false;
     this._webContentsHandler = null;
     for (const [wc, attached] of this._attached.entries()) {
+      if (!wc.isDestroyed?.()) {
+        injectedStops.push(
+          this._withTimeout(
+            wc.executeJavaScript(`window.${STATE_KEY}?.dispose?.()`, true),
+            2000
+          ).catch(() => {})
+        );
+      }
       attached.dispose();
       this._attached.delete(wc);
     }
+    await Promise.allSettled(injectedStops);
+    this._monitorWebContents = null;
     for (const entry of this._pending.values()) {
       clearTimeout(entry.timer);
       entry.reject(new Error("Bridge stopped"));
@@ -132,6 +148,7 @@ class CodexBridge {
   }
 
   _activeWebContents() {
+    if (this._monitorWebContents && !this._monitorWebContents.isDestroyed?.()) return this._monitorWebContents;
     for (const [wc] of this._attached.entries()) {
       if (!wc.isDestroyed?.()) return wc;
     }
@@ -139,7 +156,7 @@ class CodexBridge {
   }
 
   _attach(wc) {
-    if (!this._isCandidate(wc) || this._attached.has(wc)) return;
+    if (!this._running || !this._isCandidate(wc) || this._attached.has(wc)) return;
 
     const onConsole = (...eventArgs) => {
       const message = this._extractConsoleMessage(eventArgs);
@@ -220,8 +237,23 @@ class CodexBridge {
   }
 
   async _inject(wc) {
-    if (!this._isCandidate(wc)) return;
+    if (!this._running || !this._attached.has(wc) || !this._isCandidate(wc) || this._injecting.has(wc)) return;
+    this._injecting.add(wc);
     try {
+      const capable = await this._withTimeout(
+        wc.executeJavaScript(
+          `Boolean(window.electronBridge && typeof window.electronBridge.sendMessageFromView === 'function')`,
+          true
+        ),
+        5000
+      );
+      if (!capable || !this._running || !this._attached.has(wc)) return;
+      if (this._monitorWebContents?.isDestroyed?.()) this._monitorWebContents = null;
+      if (this._monitorWebContents && this._monitorWebContents !== wc) {
+        await wc.executeJavaScript(`window.${STATE_KEY}?.dispose?.()`, true).catch(() => {});
+        return;
+      }
+      this._monitorWebContents = wc;
       const check = await this._withTimeout(
         wc.executeJavaScript(
           `(() => window.${STATE_KEY} ? { version: window.${STATE_KEY}.version, started: window.${STATE_KEY}.started } : null)()`,
@@ -246,12 +278,15 @@ class CodexBridge {
           /* ignore */
         }
       }
+      if (!this._running || !this._attached.has(wc)) return;
       this.logger?.info("agent", "Injecting Codex monitor script");
       await this._withTimeout(wc.executeJavaScript(buildInjectionScript(), true), 30000);
       this.logger?.info("agent", "Injection complete");
     } catch (e) {
       this.logger?.warn("agent", "Injection failed, will retry", e?.message);
-      setTimeout(() => this._inject(wc).catch(() => {}), 5000);
+      if (this._running) setTimeout(() => this._inject(wc).catch(() => {}), 5000);
+    } finally {
+      this._injecting.delete(wc);
     }
   }
 

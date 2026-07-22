@@ -381,10 +381,17 @@ class SessionManager {
   async _retireInvalidCard(sessionId, cardInfo, reason) {
     cardInfo.retired = true;
     this.activeCards.delete(sessionId);
-    this._markTerminal(sessionId);
+    if (cardInfo.streamingText) this._pendingStreaming.set(sessionId, cardInfo.streamingText);
     await this._persistActiveCards();
     this._checkRefreshTimer();
-    this.logger?.warn("session", "retired unrecoverable running card", { sessionId, reason });
+    this.logger?.warn("session", "rebuilding invalid running card", { sessionId, reason });
+    const chatInfo = this.store.getSessionChat(sessionId);
+    return this._doStartRunningCard(
+      sessionId,
+      cardInfo.status || RUN_STATUS.RUNNING,
+      cardInfo.sessionTitle || chatInfo?.sessionTitle || "",
+      chatInfo?.cwd || ""
+    );
   }
 
   async updateStreamingContent(sessionId, streamingText, phase) {
@@ -396,7 +403,14 @@ class SessionManager {
     const cardInfo = this.activeCards.get(sessionId);
     if (!cardInfo) {
       this._pendingStreaming.set(sessionId, streamingText || "");
-      return;
+      const chatInfo = this.store.getSessionChat(sessionId);
+      if (!chatInfo?.chatId) return;
+      return this._doStartRunningCard(
+        sessionId,
+        phase || RUN_STATUS.RUNNING,
+        chatInfo.sessionTitle || chatInfo.chatName || "",
+        chatInfo.cwd || ""
+      );
     }
     const next = streamingText || "";
     if (phase) cardInfo.phase = phase;

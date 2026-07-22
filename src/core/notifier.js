@@ -11,6 +11,8 @@
  */
 
 const { AGENT_EVENT_TYPES } = require("../agent/agent-events");
+const crypto = require("crypto");
+const QUESTION_DEDUP_MS = 60 * 60 * 1000;
 
 class Notifier {
   constructor(stateStore, sessionManager, feishuClient, imageHandler, logger) {
@@ -20,25 +22,30 @@ class Notifier {
     this.images = imageHandler;
     this.logger = logger;
 
-    // question(lowercased) -> timestamp; relayed from Feishu, suppress echo.
+    // fingerprint -> timestamp; relayed from Feishu, suppress echo.
     this._relayed = new Map();
-    // sessionId -> Set(question) already mirrored to Feishu (avoid dup).
-    this._synced = new Map();
+    const now = Date.now();
+    this._sentQuestions = new Map(
+      (this.store.getState("sentQuestions") || [])
+        .map((entry) => typeof entry === "string" ? [entry, now] : [entry?.key, Number(entry?.sentAt) || 0])
+        .filter(([key, sentAt]) => key && now - sentAt < QUESTION_DEDUP_MS)
+    );
+    this._sendingQuestions = new Set();
   }
 
   // --- Relay tracking (called by the router when forwarding to the agent) ---
 
   markRelayed(sessionId, question) {
     if (!question) return;
-    const key = question.trim().toLowerCase();
+    const key = this._questionFingerprint(sessionId, question);
     if (!key) return;
     this._relayed.set(key, Date.now());
     setTimeout(() => this._relayed.delete(key), 30 * 60 * 1000);
   }
 
-  _isRelayed(question) {
+  _isRelayed(sessionId, question) {
     if (!question) return false;
-    const key = question.trim().toLowerCase();
+    const key = this._questionFingerprint(sessionId, question);
     if (!key) return false;
     if (this._relayed.has(key)) {
       this._relayed.delete(key);
@@ -47,9 +54,45 @@ class Notifier {
     return false;
   }
 
-  _hasRelayed(question) {
+  _hasRelayed(sessionId, question) {
     if (!question) return false;
-    return this._relayed.has(question.trim().toLowerCase());
+    return this._relayed.has(this._questionFingerprint(sessionId, question));
+  }
+
+  _questionFingerprint(sessionId, question) {
+    const normalized = String(question || "").trim().replace(/\s+/g, " ").toLowerCase();
+    return crypto.createHash("sha256").update(`${sessionId || ""}\0${normalized}`).digest("hex");
+  }
+
+  async _rememberQuestion(key) {
+    this._sentQuestions.delete(key);
+    this._sentQuestions.set(key, Date.now());
+    while (this._sentQuestions.size > 500) this._sentQuestions.delete(this._sentQuestions.keys().next().value);
+    await this.store.setState(
+      "sentQuestions",
+      [...this._sentQuestions].map(([fingerprint, sentAt]) => ({ key: fingerprint, sentAt }))
+    );
+  }
+
+  _wasQuestionSent(key) {
+    const sentAt = this._sentQuestions.get(key);
+    if (!sentAt) return false;
+    if (Date.now() - sentAt < QUESTION_DEDUP_MS) return true;
+    this._sentQuestions.delete(key);
+    return false;
+  }
+
+  async _sendQuestionOnce(sessionId, question) {
+    const key = this._questionFingerprint(sessionId, question);
+    if (this._wasQuestionSent(key) || this._sendingQuestions.has(key)) return;
+    this._sendingQuestions.add(key);
+    try {
+      await this.sessions.sendQuestionToChat(sessionId, question);
+      // ponytail: one-hour content identity bridges incompatible Manager/MCP turn ids.
+      await this._rememberQuestion(key);
+    } finally {
+      this._sendingQuestions.delete(key);
+    }
   }
 
   clearTerminal(sessionId) {
@@ -152,20 +195,11 @@ class Notifier {
 
     // Mirror the question BEFORE any completion card (§9).
     if (question && question.trim()) {
-      if (this._hasRelayed(question)) {
+      if (this._hasRelayed(sessionId, question)) {
         // relayed from Feishu -> already visible, skip echo
+        await this._rememberQuestion(this._questionFingerprint(sessionId, question));
       } else {
-        const set = this._synced.get(sessionId) || new Set();
-        const key = question.trim().toLowerCase();
-        if (!set.has(key)) {
-          set.add(key);
-          this._synced.set(sessionId, set);
-          try {
-            await this.sessions.sendQuestionToChat(sessionId, question);
-          } catch {
-            set.delete(key);
-          }
-        }
+        await this._sendQuestionOnce(sessionId, question);
       }
     }
 
@@ -175,12 +209,12 @@ class Notifier {
   async _onQuestionSent(event) {
     const { sessionId, question } = event;
     if (!question) return;
-    // Skip if task_started already mirrored it.
-    const set = this._synced.get(sessionId);
-    if (set && set.has(question.trim().toLowerCase())) return;
     // Skip if relayed from Feishu (would duplicate the user's own message).
-    if (this._isRelayed(question)) return;
-    await this.sessions.sendQuestionToChat(sessionId, question);
+    if (this._isRelayed(sessionId, question)) {
+      await this._rememberQuestion(this._questionFingerprint(sessionId, question));
+      return;
+    }
+    await this._sendQuestionOnce(sessionId, question);
   }
 
   async _onTaskCompleted(event) {

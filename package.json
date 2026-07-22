@@ -5,7 +5,8 @@
   "private": true,
   "scripts": {
     "build": "node build.js",
-    "dev": "node build.js --watch"
+    "dev": "node build.js --watch",
+    "test": "node test/session-manager-sequence-recovery.test.js && node test/notifier-question-dedup.test.js && node test/sidebar-toggle-targeting.test.js"
   },
   "dependencies": {
     "@larksuiteoapi/node-sdk": "^1.42.0"
